@@ -42,14 +42,20 @@ http://<cache>:8080/s/<expires>/<signature>/movies/videos/<movie-id>/hls/master.
 ```
 
 and `signature = base64url(md5("<expires> <scope> <secret>"))`, where the
-scope is the folder the token unlocks. There are exactly four:
+scope is the folder the token unlocks:
+
+Movie URLs also carry a `480p` or `1080p` segment before `movies/`. To sign
+a movie link, the backend appends the selected tier to the scope with a colon
+(for example, `videos/<id>/hls:480p`).
 
 | scope | unlocks |
 |---|---|
 | `videos/<id>/hls` | one title's whole playback package — master, every rendition, and the generated subtitle tracks under `subs/` |
 | `audio/<id>/hls` | the same for audio (reserved — nothing is stored there yet) |
-| `subtitles/<movieId>` | one title's uploaded subtitle **source** files |
+| `videos/<movieId>/subtitles` | one title’s uploaded subtitle source files |
+| `subtitles/<movieId>` | legacy uploaded subtitle source files |
 | `books/<b>/<e>/<c>/pages` | one chapter's generated reader pages |
+| `ads/<adId>` | one ad’s video versions |
 
 Those strings are not written by hand: they are generated from
 `backend/src/common/storage/media-taxonomy.ts` and pasted into both signed
@@ -113,12 +119,11 @@ does not reach them:
 - `/movies/documents/**` — book chapter source PDFs, same story: denied and
   unsignable.
 - `/movies/temp/**` — object-store staging, denied and unsignable.
-- `/movies/subtitles/**` — uploaded subtitle sources. These are signable (the
-  stream response links them under `subtitles/<movieId>`), so only the
-  token-less request is refused.
+- `/movies/videos/<id>/subtitles/**` and legacy `/movies/subtitles/**` —
+  uploaded subtitle sources. Both require a signed subtitle link.
 
-Token-less HLS segments, audio segments and book pages are refused too unless
-`LEGACY_UNSIGNED_MEDIA=allow`, which exists only for the rollout window below.
+Movie playlists and segments always require a signed tier. The legacy
+unsigned setting applies only to audio and book playback.
 
 ## Smoke test (signed links)
 
@@ -129,47 +134,16 @@ docker compose exec cache nginx -V 2>&1 | tr ' ' '\n' | grep secure_link
 # --with-http_secure_link_module
 ```
 
-Sign a link exactly the way the backend does (needs a READY movie id and the
-secret from `.env`):
+Use a published free movie with 480p and 1080p renditions. Open
+`GET /api/videos/<id>/stream` as both a free viewer and a subscribed viewer.
 
-```bash
-SECRET=$(grep '^STREAM_SIGNING_SECRET=' .env | cut -d= -f2-)
-MOVIE=<movie-uuid>
-SUB=<subtitle-uuid>            # a Subtitle row of that movie
-SCOPE="videos/$MOVIE/hls"
-SUBSCOPE="subtitles/$MOVIE"    # the uploaded SOURCE files, a scope of their own
-EXP=$(( $(date +%s) / 3600 * 3600 + 43200 ))
-sign() { printf '%s %s %s' "$EXP" "$1" "$SECRET" | openssl md5 -binary | openssl base64 | tr '+/' '-_' | tr -d '='; }
-SIG=$(sign "$SCOPE")
-SUBSIG=$(sign "$SUBSCOPE")
-BASE="http://localhost:8080"
+- Open the Free Auto URL and confirm the playlist lists 480p and lower.
+- Open a 1080p segment with the Premium link twice and check for a cache hit.
+  Request the same path using the Free URL prefix and confirm it returns 403.
+- Open the subtitle renditions advertised in each master and confirm they load.
+- Check that unsigned movie HLS requests return 403 and previously issued
+  untiered movie links return 410 so older clients refresh their links.
 
-curl -sI "$BASE/movies/videos/$MOVIE/hls/master.m3u8" | head -1          # 403 (deny) / 200 (allow)
-curl -sI "$BASE/movies/videos/$MOVIE/original.mp4" | head -1             # 403 — in BOTH modes
-curl -sI "$BASE/movies/subtitles/$MOVIE/$SUB.srt" | head -1              # 403 — in BOTH modes
-curl -sI "$BASE/movies/documents/books/<b>/<e>/<c>/original.pdf" | head -1  # 403 — in BOTH modes
-curl -sI "$BASE/s/$EXP/$SIG/movies/$SCOPE/master.m3u8" | grep -i 'HTTP/\|x-cache'   # 200 MISS
-curl -sI "$BASE/s/$EXP/$SIG/movies/$SCOPE/master.m3u8" | grep -i 'HTTP/\|x-cache'   # 200 HIT
-curl -sI "$BASE/s/$EXP/$SIG/movies/$SCOPE/720p/segment_000.ts" | head -1 # 200 — same token, whole title
-curl -sI "$BASE/s/$EXP/$SIG/movies/$SCOPE/subs/$SUB.vtt" | head -1       # 200 — same token again: the
-                                                                        #       generated tracks live INSIDE
-                                                                        #       the title's scope on purpose
-curl -sI "$BASE/s/$EXP/$SUBSIG/movies/$SUBSCOPE/$SUB.srt" | head -1      # 200 — the uploaded source, own token
-curl -sI "$BASE/s/$EXP/${SIG}x/movies/$SCOPE/master.m3u8" | head -1      # 403 — tampered signature
-OLD=$(( EXP - 86400 )); OLDSIG=$(printf '%s %s %s' "$OLD" "$SCOPE" "$SECRET" | openssl md5 -binary | openssl base64 | tr '+/' '-_' | tr -d '=')
-curl -sI "$BASE/s/$OLD/$OLDSIG/movies/$SCOPE/master.m3u8" | head -1      # 410 — expired
-curl -sI "$BASE/movies/images/movie/<image-uuid>.jpg" | head -1          # 200 — images stay public
-curl -sI "$BASE/minio/health/live" | head -1                             # 403 — MinIO's own endpoints never leave the cache
-curl -sI "$BASE/other-bucket/x.jpg" | head -1                            # 403 — only the movies bucket's served folders
-curl -si -X OPTIONS "$BASE/s/$EXP/$SIG/movies/$SCOPE/master.m3u8" | grep -i 'HTTP/\|access-control-allow'  # 204 + CORS
-```
-
-A book chapter is the same recipe with `SCOPE="books/<b>/<e>/<c>/pages"` and
-`/pages/page-001.webp` as the object.
-
-Two different valid tokens for one segment (mint a second one with
-`EXP2=$((EXP + 3600))`) must give `HIT` on the second request: the cache key
-drops the token prefix, so every token shares one entry.
 
 ## Changing `nginx.conf` or the template
 
@@ -222,47 +196,16 @@ docker compose logs --tail 20 cache        # no [emerg] line
 
 ## Rollout runbook (production)
 
-Each step is independently reversible. Do them in this order — the backend
-must never sign links the cache cannot verify, and the cache must never
-refuse links a deployed client still holds.
-
-One exception to "independently reversible": when the **scope list itself**
-changes (a media class added, a prefix renamed), the alternation is part of
-every signature, so this cache and the backend must be recreated **together**.
-Every token already in flight 403s the moment either side moves — do it while
-the catalogue is quiet, or accept one round of client-side recovery.
-
-1. **Cache VPS first.** Put `STREAM_SIGNING_SECRET=<openssl rand -hex 32>`
-   and `LEGACY_UNSIGNED_MEDIA=allow` in `.env`, then
-   `docker compose up -d --force-recreate cache`. Run the smoke test above
-   from your own machine: unsigned HLS still 200 (allow), `original.*`,
-   `subtitles/**`, `documents/**` and `temp/**` 403 even in `allow`, signed
-   200, tampered 403, expired 410. Nothing is broken for anyone yet.
-2. **Backend VPS.** Set the SAME `STREAM_SIGNING_SECRET` (and optionally
-   `STREAM_URL_TTL_SECONDS`) in `backend/.env`, redeploy. The backend refuses
-   to boot without the secret. `GET /api/videos/<id>/stream` as a subscribed
-   user must now return a `/s/<exp>/<sig>/` playlist URL, and that URL must
-   play through the cache.
-3. **Clients.** Ship the website image (the owner's `userwebsite` container
-   from a new `webtest:vX`) and the mobile build that carry
-   `staleTime: Infinity` on the stream query and the 403/410 recovery. Until
-   then an old website tab can still rebuild its player after a reconnect
-   across an hour boundary — a hiccup, not an outage.
-4. **After ~24 h** (two link lifetimes, so no client still holds a plain
-   link): set `LEGACY_UNSIGNED_MEDIA=deny`, recreate the cache container,
-   and re-run the smoke test — unsigned HLS is now 403. To back out, flip it
-   to `allow` again; nothing else changes.
-5. **Storage VPS** (independent of 1–4, can go first): follow
-   `../storage-server/README.md` — bucket policy limited to the cache
-   address(es), forwarded-IP headers stripped on the upload proxy, port 9000
-   firewalled. That is what stops the direct `:9000` / `:8443` download the
-   QA report reproduced; the token work above is what stops the same
-   download *through this cache*. Recreate this cache with the current
-   template **before** that bucket policy goes on: the template blanks the
-   viewer's `X-Forwarded-For` / `X-Real-IP` / `Forwarded` on the way to
-   storage, because MinIO checks the policy's allowed address against those
-   headers first, and a viewer's (or a TLS proxy's) header would otherwise
-   get every cache MISS refused.
+1. Keep the storage origin on a private network. Its anonymous read policy
+   must allow only the cache server addresses. The upload proxy must reject
+   media downloads.
+2. Build the new backend image, then run
+   `docker compose run --rm --no-deps backend node dist/videos/backfill-free-playlists.js`.
+   Address any existing free titles reported without a supported rendition.
+3. Redeploy the backend and every cache server together with the same
+   `STREAM_SIGNING_SECRET`. New movie URLs sign the tier as part of the
+   scope. The cache returns 410 for the old, valid untiered movie URLs.
+4. Run the smoke test above with both viewer types before opening traffic.
 
 The secret ends up in the rendered `/etc/nginx/conf.d/default.conf` inside
 the container — root-readable on the cache VPS, the same exposure class as
